@@ -1,3 +1,4 @@
+import cors from 'cors';
 import express from 'express';
 import type { Pool } from 'pg';
 import { traceMiddleware, type Clock } from '@ph/common';
@@ -5,7 +6,7 @@ import { createPayment, applyGatewayResult } from './payments.js';
 
 export function buildApp(pool: Pool, clock: Clock, gatewayUrl: string, selfUrl = process.env.SELF_URL ?? 'http://localhost:3001') {
   const app = express();
-  app.use(express.json(), traceMiddleware);
+  app.use(cors({ origin: true, exposedHeaders: ['x-trace-id'] }), express.json(), traceMiddleware);
 
   app.post('/payments', async (req, res) => {
     const p = await createPayment(pool, clock, String(req.body.applicantId));
