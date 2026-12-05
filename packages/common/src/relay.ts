@@ -3,21 +3,38 @@ import type { Pool } from 'pg';
 
 export const EXCHANGE = 'events';
 
-/** Polls the outbox and publishes with broker confirms. At-least-once; consumers dedupe via inbox. */
-export async function startRelay(pool: Pool, amqpUrl: string, opts = { batch: 100, idleMs: 200 }) {
-  const conn = await amqp.connect(amqpUrl);
-  const ch = await conn.createConfirmChannel();
-  await ch.assertExchange(EXCHANGE, 'topic', { durable: true });
+/**
+ * Polls the outbox and publishes with broker confirms. At-least-once; consumers dedupe via inbox.
+ * If the broker is down, events simply wait in the outbox and the relay reconnects with back-off.
+ */
+export function startRelay(pool: Pool, amqpUrl: string, opts = { batch: 100, idleMs: 200 }) {
   let stopped = false;
+  let current: { conn: amqp.ChannelModel; ch: amqp.ConfirmChannel } | null = null;
 
-  const loop = async () => {
+  const run = async () => {
+    let backoff = 500;
     while (!stopped) {
-      const n = await relayOnce(pool, ch, opts.batch).catch(e => { console.error('relay error', e); return 0; });
-      if (n === 0) await new Promise(r => setTimeout(r, opts.idleMs));
+      try {
+        const conn = await amqp.connect(amqpUrl);
+        const ch = await conn.createConfirmChannel();
+        await ch.assertExchange(EXCHANGE, 'topic', { durable: true });
+        current = { conn, ch };
+        let broken = false;
+        conn.on('error', () => { broken = true; });
+        conn.on('close', () => { broken = true; });
+        backoff = 500;
+        while (!stopped && !broken) {
+          const n = await relayOnce(pool, ch, opts.batch);
+          if (n === 0) await new Promise(r => setTimeout(r, opts.idleMs));
+        }
+      } catch (e) {
+        console.error('relay: broker unavailable, retrying', (e as Error).message);
+      }
+      if (!stopped) { await new Promise(r => setTimeout(r, backoff)); backoff = Math.min(backoff * 2, 10_000); }
     }
   };
-  loop();
-  return { stop: async () => { stopped = true; await ch.close(); await conn.close(); } };
+  run();
+  return { stop: async () => { stopped = true; await current?.conn.close().catch(() => {}); } };
 }
 
 export async function relayOnce(pool: Pool, ch: amqp.ConfirmChannel, batch: number) {
